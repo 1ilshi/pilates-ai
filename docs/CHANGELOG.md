@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.4.3 — 2026-11-29
+
+- **The complete macOS app bundle is ad-hoc signed.** This free, internal-use
+  signing option requires no Apple Developer certificate. It does not notarize
+  the app or remove Gatekeeper warnings.
+
 ## 2.4.2 — 2026-11-27
 
 - **The window controls sit at the right edge of the title bar.** In 2.4.1 they

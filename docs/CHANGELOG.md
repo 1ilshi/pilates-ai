@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.4.4 — 2026-11-30
+
+- **The macOS app launches again.** 2.4.3 ad-hoc signed the bundle, but Tauri
+  also turned on the hardened runtime by default, which enables library
+  validation and refuses the separately shipped `libonnxruntime.dylib`. The
+  app aborted at startup with "Failed to load ONNX Runtime dylib". The
+  hardened runtime is now disabled for the ad-hoc build, so the bundle loads
+  ONNX Runtime and starts normally. Notarized builds will need it back,
+  together with the library-validation entitlement.
+
 ## 2.4.3 — 2026-11-29
 
 - **The complete macOS app bundle is ad-hoc signed.** This free, internal-use

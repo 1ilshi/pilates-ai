@@ -157,6 +157,8 @@ fn main() {
             commands::get_pose_definitions,
             commands::movement_phases,
             commands::start_preview,
+            commands::start_external_preview,
+            commands::push_preview_frame,
             commands::stop_preview,
             commands::set_preview_pose,
             commands::start_session,

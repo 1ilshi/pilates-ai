@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { Camera, Check, RefreshCw } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Camera, Check, Film, RefreshCw } from "lucide-react";
 import {
   Button,
   Card,
@@ -18,7 +18,14 @@ import {
   type CameraDescriptor,
   type EngineStatus,
 } from "../lib/ipc";
-import { getSelectedCamera, setSelectedCamera } from "../lib/cameraPreference";
+import {
+  getDemoVideoFile,
+  getSelectedCameraSource,
+  setDemoVideoFile,
+  setSelectedCameraSource,
+  type CameraSourcePreference,
+} from "../lib/cameraPreference";
+import { enumerateWebCameras, type WebCameraDescriptor } from "../lib/externalVideo";
 
 export interface SettingsPageProps {
   update: UpdateState;
@@ -52,16 +59,27 @@ function Panel({
 export function SettingsPage({ update, engine }: SettingsPageProps) {
   const native = isTauri();
   const [cameras, setCameras] = useState<CameraDescriptor[]>([]);
-  const [selected, setSelected] = useState<number | null>(() => getSelectedCamera());
+  const [webCameras, setWebCameras] = useState<WebCameraDescriptor[]>([]);
+  const [selected, setSelected] = useState<CameraSourcePreference>(() => getSelectedCameraSource());
+  const [demoFileName, setDemoFileName] = useState<string | null>(
+    () => getDemoVideoFile()?.name ?? null,
+  );
   const [checking, setChecking] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const checkCameras = useCallback(async () => {
     if (!native) return;
     setChecking(true);
     setCameraError(null);
     try {
-      setCameras(await listCameras());
+      const nativeDevices = await listCameras().catch((error) => {
+        setCameraError(String(error));
+        return [] as CameraDescriptor[];
+      });
+      const virtualDevices = await enumerateWebCameras(nativeDevices);
+      setCameras(nativeDevices);
+      setWebCameras(virtualDevices);
     } catch (error) {
       setCameraError(String(error));
     } finally {
@@ -73,8 +91,28 @@ export function SettingsPage({ update, engine }: SettingsPageProps) {
     void checkCameras();
   }, [checkCameras]);
 
-  const externalCount = cameras.filter((camera) => !camera.is_default).length;
-  const current = cameras.find((camera) => camera.index === (selected ?? 0));
+  const totalCameras = cameras.length + webCameras.length;
+  const externalCount = cameras.filter((camera) => !camera.is_default).length + webCameras.length;
+  const selectedValue =
+    selected.kind === "default"
+      ? "default"
+      : selected.kind === "native"
+        ? `native:${selected.index}`
+        : selected.kind === "media"
+          ? `media:${selected.deviceId}`
+          : "video";
+
+  const activeLabel =
+    selected.kind === "video"
+      ? demoFileName
+        ? `Local video: ${demoFileName}`
+        : `Local video (${selected.fileName || "choose a file"})`
+      : selected.kind === "media"
+        ? webCameras.find((cam) => cam.deviceId === selected.deviceId)?.label ?? selected.label
+        : selected.kind === "native"
+          ? cameras.find((cam) => cam.index === selected.index)?.human_name ??
+            `camera ${selected.index}`
+          : cameras.find((cam) => cam.is_default)?.human_name ?? "the engine's default camera";
 
   // About-panel facts, mirroring the top-bar engine dot in App.tsx.
   const engineReady = !!engine?.runtime_found && !!engine?.inference_available;
@@ -128,29 +166,67 @@ export function SettingsPage({ update, engine }: SettingsPageProps) {
           <span className="text-xs text-muted-foreground">
             {checking
               ? "Looking for devices…"
-              : cameras.length === 0
-                ? "No camera detected"
-                : `${cameras.length} camera${cameras.length === 1 ? "" : "s"} detected${externalCount > 0 ? ` · ${externalCount} external` : ""}`}
+              : totalCameras === 0
+                ? "No camera detected (you can still pick a local video file)"
+                : `${totalCameras} camera${totalCameras === 1 ? "" : "s"} detected${externalCount > 0 ? ` · ${externalCount} external/virtual` : ""}`}
           </span>
         </div>
 
         {cameraError && (
           <p className="text-xs text-red-300" title={cameraError}>
-            Could not list cameras — {cameraError}
+            Could not list native cameras — {cameraError}
           </p>
         )}
 
-        {native && cameras.length > 0 && (
+        {native && (
           <div className="space-y-2">
             <label htmlFor="settings-camera" className="text-xs font-medium text-foreground">
               Input device
             </label>
             <Select
-              value={selected === null ? "default" : String(selected)}
+              value={selectedValue}
               onValueChange={(value) => {
-                const next = value === "default" ? null : Number(value);
-                setSelectedCamera(next);
-                setSelected(next);
+                if (value === "default") {
+                  const next: CameraSourcePreference = { kind: "default" };
+                  setSelectedCameraSource(next);
+                  setSelected(next);
+                  return;
+                }
+                if (value.startsWith("native:")) {
+                  const index = Number(value.slice("native:".length));
+                  const cam = cameras.find((item) => item.index === index);
+                  const next: CameraSourcePreference = {
+                    kind: "native",
+                    index,
+                    label: cam?.human_name,
+                  };
+                  setSelectedCameraSource(next);
+                  setSelected(next);
+                  return;
+                }
+                if (value.startsWith("media:")) {
+                  const deviceId = value.slice("media:".length);
+                  const cam = webCameras.find((item) => item.deviceId === deviceId);
+                  const next: CameraSourcePreference = {
+                    kind: "media",
+                    deviceId,
+                    label: cam?.label ?? "Virtual camera",
+                  };
+                  setSelectedCameraSource(next);
+                  setSelected(next);
+                  return;
+                }
+                if (value === "video") {
+                  const next: CameraSourcePreference = {
+                    kind: "video",
+                    fileName: demoFileName ?? "",
+                  };
+                  setSelectedCameraSource(next);
+                  setSelected(next);
+                  if (!demoFileName) {
+                    fileInputRef.current?.click();
+                  }
+                }
               }}
             >
               <SelectTrigger id="settings-camera" className="max-w-md">
@@ -159,18 +235,64 @@ export function SettingsPage({ update, engine }: SettingsPageProps) {
               <SelectContent>
                 <SelectItem value="default">Default camera</SelectItem>
                 {cameras.map((camera) => (
-                  <SelectItem key={camera.index} value={String(camera.index)}>
+                  <SelectItem key={`native:${camera.index}`} value={`native:${camera.index}`}>
                     {camera.human_name || `Camera ${camera.index}`}
                     {camera.description ? ` — ${camera.description}` : ""}
                   </SelectItem>
                 ))}
+                {webCameras.map((camera) => (
+                  <SelectItem key={`media:${camera.deviceId}`} value={`media:${camera.deviceId}`}>
+                    {camera.label}
+                    {camera.isVirtual ? " — Virtual camera" : " — WebView camera"}
+                  </SelectItem>
+                ))}
+                <SelectItem value="video">
+                  {demoFileName ? `Local video file — ${demoFileName}` : "Local video file (.mp4 / .webm)"}
+                </SelectItem>
               </SelectContent>
             </Select>
+
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="video/*"
+              className="hidden"
+              onChange={(event) => {
+                const file = event.target.files?.[0] ?? null;
+                event.target.value = "";
+                if (!file) return;
+                const loaded = setDemoVideoFile(file);
+                if (loaded) {
+                  setDemoFileName(loaded.name);
+                  const next: CameraSourcePreference = { kind: "video", fileName: loaded.name };
+                  setSelectedCameraSource(next);
+                  setSelected(next);
+                }
+              }}
+            />
+
+            {selected.kind === "video" && (
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  <Film className="size-4" aria-hidden="true" />
+                  {demoFileName ? "Change video file" : "Choose video file…"}
+                </Button>
+                <span className="text-xs text-muted-foreground">
+                  {demoFileName
+                    ? `Ready: ${demoFileName} (loops automatically at 30 FPS)`
+                    : "Pick an .mp4 or .webm clip to run pose detection on."}
+                </span>
+              </div>
+            )}
+
             <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
               <Camera className="size-3.5" aria-hidden="true" />
-              {current
-                ? `Using ${current.human_name || `camera ${current.index}`}`
-                : "Using the engine's default camera"}
+              Using {activeLabel}
               {" · takes effect when the next preview starts"}
             </p>
           </div>

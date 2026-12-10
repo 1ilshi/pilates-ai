@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.4.5 — 2026-12-11
+
+- **Virtual cameras and local video files are supported for capture.**
+  Settings → Camera now discovers WebView-visible virtual cameras (such as OBS
+  Virtual Camera on Windows, which MediaFoundation previously skipped) and lets
+  clinicians or presenters load a local `.mp4`/`.webm` video file directly into
+  the 30 Hz pose-detection pipeline.
+- **Windows-only release packaging.** The desktop release workflow builds the
+  Windows NSIS `.exe` and `.msi` installers.
+
 ## 2.4.4 — 2026-11-30
 
 - **The macOS app launches again.** 2.4.3 ad-hoc signed the bundle, but Tauri

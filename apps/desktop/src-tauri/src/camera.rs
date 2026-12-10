@@ -65,10 +65,18 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+#[cfg(test)]
 fn index_to_u32(index: &CameraIndex) -> u32 {
     match index {
         CameraIndex::Index(value) => *value,
         CameraIndex::String(value) => value.parse().unwrap_or(0),
+    }
+}
+
+fn reported_index(index: &CameraIndex, fallback: u32) -> u32 {
+    match index {
+        CameraIndex::Index(value) => *value,
+        CameraIndex::String(value) => value.parse().unwrap_or(fallback),
     }
 }
 
@@ -87,6 +95,20 @@ const ENUMERATION_HINT: &str = "";
 const OPEN_FAILURE_HINT: &str = " (check that no other app is using the camera and that your \
                                 camera privacy settings allow access)";
 
+/// Resolve a device index reported by [`list_cameras`] back to the backend's
+/// native [`CameraIndex`], preserving `CameraIndex::String` identifiers used
+/// by backends such as AVFoundation for virtual cameras.
+fn resolve_camera_index(device_index: u32) -> CameraIndex {
+    if let Ok(infos) = query(ApiBackend::Auto) {
+        if let Some(info) = infos.iter().enumerate().find_map(|(position, info)| {
+            (reported_index(info.index(), position as u32) == device_index).then_some(info)
+        }) {
+            return info.index().clone();
+        }
+    }
+    CameraIndex::Index(device_index)
+}
+
 /// Enumerate available capture devices.
 pub fn list_cameras() -> EngineResult<Vec<CameraDescriptor>> {
     let infos = query(ApiBackend::Auto).map_err(|e| {
@@ -97,7 +119,7 @@ pub fn list_cameras() -> EngineResult<Vec<CameraDescriptor>> {
         .iter()
         .enumerate()
         .map(|(position, info)| CameraDescriptor {
-            index: index_to_u32(info.index()),
+            index: reported_index(info.index(), position as u32),
             human_name: info.human_name().to_string(),
             description: info.description().to_string(),
             is_default: position == 0,
@@ -149,6 +171,78 @@ impl CameraHandle {
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
+    }
+
+    /// Push a decoded RGB8 frame from an external source (e.g. WebView virtual
+    /// camera or local video file).
+    pub fn push_rgb_frame(&self, width: u32, height: u32, rgb: Vec<u8>) -> EngineResult<()> {
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(3))
+            .ok_or_else(|| EngineError::Invalid("frame dimensions overflow".into()))?;
+        if width == 0 || height == 0 || rgb.len() != expected {
+            return Err(EngineError::Invalid(format!(
+                "invalid RGB frame buffer: expected {expected} bytes for {width}x{height}, got {}",
+                rgb.len()
+            )));
+        }
+
+        let frame = Frame {
+            width,
+            height,
+            rgb,
+            captured_at_ms: now_ms(),
+            sequence: self.sequence.fetch_add(1, Ordering::Relaxed) + 1,
+        };
+        self.latest.store(Some(Arc::new(frame)));
+        Ok(())
+    }
+}
+
+/// Convert a packed RGBA8 buffer (from a browser canvas) into RGB8.
+pub fn rgba_to_rgb(width: u32, height: u32, rgba: &[u8]) -> EngineResult<Vec<u8>> {
+    let pixel_count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| EngineError::Invalid("frame dimensions overflow".into()))?;
+    let expected = pixel_count
+        .checked_mul(4)
+        .ok_or_else(|| EngineError::Invalid("frame byte length overflow".into()))?;
+    if width == 0 || height == 0 || rgba.len() != expected {
+        return Err(EngineError::Invalid(format!(
+            "invalid RGBA frame buffer: expected {expected} bytes for {width}x{height}, got {}",
+            rgba.len()
+        )));
+    }
+
+    let mut rgb = Vec::with_capacity(pixel_count * 3);
+    for px in rgba.chunks_exact(4) {
+        rgb.extend_from_slice(&px[..3]);
+    }
+    Ok(rgb)
+}
+
+/// Create a camera handle fed externally by [`CameraHandle::push_rgb_frame`].
+///
+/// Used when the frontend captures a DirectShow virtual camera (such as OBS
+/// Virtual Camera on Windows) or a local demo video file via WebView2.
+pub fn start_external(human_name: String, description: String) -> CameraHandle {
+    CameraHandle {
+        latest: Arc::new(ArcSwapOption::empty()),
+        running: Arc::new(AtomicBool::new(true)),
+        sequence: Arc::new(AtomicU64::new(0)),
+        last_error: Arc::new(Mutex::new(None)),
+        thread: None,
+        device: CameraDescriptor {
+            index: u32::MAX,
+            human_name,
+            description,
+            is_default: false,
+        },
+        negotiated: CameraFormat::new(
+            Resolution::new(TARGET_WIDTH, TARGET_HEIGHT),
+            FrameFormat::RAWRGB,
+            TARGET_FPS,
+        ),
     }
 }
 
@@ -270,10 +364,12 @@ pub fn start(device_index: u32) -> EngineResult<CameraHandle> {
     let thread_error = Arc::clone(&last_error);
     let frame_interval = Duration::from_millis(1000 / TARGET_FPS as u64);
 
+    let resolved_index = resolve_camera_index(device_index);
+
     let handle = thread::Builder::new()
         .name("pilates-camera".into())
         .spawn(move || {
-            let index = CameraIndex::Index(device_index);
+            let index = resolved_index;
 
             // Negotiate a format the device can actually deliver; see
             // `open_camera` for why one request is not enough.
@@ -437,6 +533,27 @@ mod tests {
         // GRAY (IR) cameras cannot be decoded into RGB frames.
         assert!(select_best_format(&[fmt((640, 480), FrameFormat::GRAY, 30)]).is_none());
         assert!(select_best_format(&[]).is_none());
+    }
+
+    #[test]
+    fn external_handle_accepts_rgba_frames() {
+        let handle = start_external("OBS Virtual Camera".into(), "Virtual camera".into());
+        assert!(handle.is_running());
+        assert_eq!(handle.frames_captured(), 0);
+
+        let rgba = vec![
+            10, 20, 30, 255, // pixel 0
+            40, 50, 60, 255, // pixel 1
+        ];
+        let rgb = rgba_to_rgb(2, 1, &rgba).expect("rgba should convert");
+        assert_eq!(rgb, vec![10, 20, 30, 40, 50, 60]);
+
+        handle.push_rgb_frame(2, 1, rgb).expect("frame should store");
+        assert_eq!(handle.frames_captured(), 1);
+        let stored = handle.latest().expect("latest frame should exist");
+        assert_eq!(stored.width, 2);
+        assert_eq!(stored.height, 1);
+        assert_eq!(stored.rgb, vec![10, 20, 30, 40, 50, 60]);
     }
 
     #[test]

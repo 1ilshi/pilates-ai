@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Camera, Square, Play, Volume2, VolumeX } from "lucide-react";
+import { Camera, Film, Square, Play, Volume2, VolumeX } from "lucide-react";
 import { JointAngleGauge, type DetectionBox } from "@pilates/viz";
 import type { Keypoint2D, PoseId } from "@pilates/types";
 import { poseDisplayLabel } from "@pilates/types";
@@ -22,7 +22,12 @@ import {
 import { LivePreview } from "../components/LivePreview";
 import { useTauriCapture } from "../hooks/useTauriCapture";
 import { signalSync } from "../lib/syncSignal";
-import { getSelectedCamera } from "../lib/cameraPreference";
+import {
+  getDemoVideoFile,
+  getSelectedCameraSource,
+  setDemoVideoFile,
+  setSelectedCameraSource,
+} from "../lib/cameraPreference";
 import {
   captureStatus,
   engineStatus,
@@ -56,6 +61,7 @@ export function ActiveCapturePage({ patient, onSessionComplete }: ActiveCaptureP
     telemetryFrames,
     status,
     cameras,
+    webCameras,
     engineError,
     busy,
     start,
@@ -71,6 +77,11 @@ export function ActiveCapturePage({ patient, onSessionComplete }: ActiveCaptureP
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [finishing, setFinishing] = useState(false);
   const [capture, setCapture] = useState<CaptureStatus | null>(null);
+  const [selectedSource, setSelectedSource] = useState(() => getSelectedCameraSource());
+  const [demoVideoName, setDemoVideoName] = useState<string | null>(
+    () => getDemoVideoFile()?.name ?? null,
+  );
+  const videoInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!native) return;
@@ -183,12 +194,17 @@ export function ActiveCapturePage({ patient, onSessionComplete }: ActiveCaptureP
       setSessionError("Select a patient before starting a session.");
       return;
     }
+    const source = getSelectedCameraSource();
+    if (source.kind === "video" && !getDemoVideoFile()) {
+      setSessionError("Choose a local video file first, or switch input device in Settings.");
+      return;
+    }
     setSessionError(null);
     try {
       const id = await startSession(patient.id, poseId);
       setSessionId(id);
       lastRepRef.current = 0;
-      await start(getSelectedCamera() ?? undefined, poseId);
+      await start(source, poseId);
     } catch (error) {
       setSessionError(String(error));
     }
@@ -467,7 +483,7 @@ export function ActiveCapturePage({ patient, onSessionComplete }: ActiveCaptureP
             {!sessionId && (
               <Button
                 variant="outline"
-                onClick={() => void (running ? stop() : start(getSelectedCamera() ?? undefined, poseId))}
+                onClick={() => void (running ? stop() : start(getSelectedCameraSource(), poseId))}
                 disabled={!native || busy}
                 className="w-full"
               >
@@ -475,6 +491,39 @@ export function ActiveCapturePage({ patient, onSessionComplete }: ActiveCaptureP
               </Button>
             )}
           </div>
+
+          <input
+            ref={videoInputRef}
+            type="file"
+            accept="video/*"
+            className="hidden"
+            onChange={(event) => {
+              const file = event.target.files?.[0] ?? null;
+              event.target.value = "";
+              if (!file) return;
+              const loaded = setDemoVideoFile(file);
+              if (loaded) {
+                const next = { kind: "video" as const, fileName: loaded.name };
+                setSelectedCameraSource(next);
+                setSelectedSource(next);
+                setDemoVideoName(loaded.name);
+                setSessionError(null);
+              }
+            }}
+          />
+
+          {selectedSource.kind === "video" && !demoVideoName && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => videoInputRef.current?.click()}
+              className="w-full"
+            >
+              <Film className="h-4 w-4" aria-hidden="true" />
+              Pick demo video file…
+            </Button>
+          )}
 
           <button
             type="button"
@@ -489,12 +538,23 @@ export function ActiveCapturePage({ patient, onSessionComplete }: ActiveCaptureP
             {muted ? "Chime muted" : "Chime on rep completion"}
           </button>
 
-          {cameras.length > 1 && (
+          {(cameras.length + webCameras.length > 1 ||
+            selectedSource.kind === "media" ||
+            selectedSource.kind === "video") && (
             <p className="text-xs text-muted-foreground">
-              {cameras.length} cameras detected — using{" "}
-              {status?.device?.human_name ??
-                cameras.find((camera) => camera.index === (getSelectedCamera() ?? 0))?.human_name ??
-                `device ${getSelectedCamera() ?? 0}`}
+              {selectedSource.kind === "video"
+                ? `Using video file: ${demoVideoName ?? "not loaded"}`
+                : selectedSource.kind === "media"
+                  ? `Using virtual camera: ${status?.device?.human_name ?? selectedSource.label}`
+                  : `${cameras.length + webCameras.length} cameras detected — using ${
+                      status?.device?.human_name ??
+                      cameras.find(
+                        (camera) =>
+                          camera.index ===
+                          (selectedSource.kind === "native" ? selectedSource.index : 0),
+                      )?.human_name ??
+                      `device ${selectedSource.kind === "native" ? selectedSource.index : 0}`
+                    }`}
               .
             </p>
           )}

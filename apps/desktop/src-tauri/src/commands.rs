@@ -489,16 +489,12 @@ pub fn get_pose_definitions(state: State<'_, AppState>) -> PoseDefinitionDocumen
 // Commands: preview pipeline
 // ---------------------------------------------------------------------------
 
-#[tauri::command]
-pub fn start_preview(
+fn start_preview_with_handle(
     app: AppHandle,
-    state: State<'_, AppState>,
-    device_index: Option<u32>,
+    state: &State<'_, AppState>,
+    handle: camera::CameraHandle,
     pose_id: Option<String>,
 ) -> EngineResult<PreviewStatus> {
-    stop_preview_inner(&state)?;
-
-    let handle = camera::start(device_index.unwrap_or(0))?;
     let device = handle.device().clone();
 
     if let Ok(mut guard) = state.camera.lock() {
@@ -537,6 +533,69 @@ pub fn start_preview(
         provider: "pending".into(),
         inference_available: true,
     })
+}
+
+#[tauri::command]
+pub fn start_preview(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    device_index: Option<u32>,
+    pose_id: Option<String>,
+) -> EngineResult<PreviewStatus> {
+    stop_preview_inner(&state)?;
+
+    let handle = camera::start(device_index.unwrap_or(0))?;
+    start_preview_with_handle(app, &state, handle, pose_id)
+}
+
+#[tauri::command]
+pub fn start_external_preview(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    human_name: Option<String>,
+    description: Option<String>,
+    pose_id: Option<String>,
+) -> EngineResult<PreviewStatus> {
+    stop_preview_inner(&state)?;
+
+    let handle = camera::start_external(
+        human_name.unwrap_or_else(|| "Virtual camera".into()),
+        description.unwrap_or_else(|| "WebView video stream".into()),
+    );
+    start_preview_with_handle(app, &state, handle, pose_id)
+}
+
+/// Decode an 8-byte `[width_le, height_le]` header followed by packed RGBA8 pixels.
+fn decode_raw_rgba_frame(bytes: &[u8]) -> EngineResult<(u32, u32, Vec<u8>)> {
+    if bytes.len() < 8 {
+        return Err(EngineError::Invalid(
+            "raw frame payload must include 8-byte dimension header".into(),
+        ));
+    }
+    let width = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let height = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let rgb = camera::rgba_to_rgb(width, height, &bytes[8..])?;
+    Ok((width, height, rgb))
+}
+
+#[tauri::command]
+pub fn push_preview_frame(
+    state: State<'_, AppState>,
+    request: tauri::ipc::Request<'_>,
+) -> EngineResult<()> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err(EngineError::Invalid(
+            "expected raw binary frame payload".into(),
+        ));
+    };
+    let (width, height, rgb) = decode_raw_rgba_frame(bytes)?;
+
+    if let Ok(guard) = state.camera.lock() {
+        if let Some(camera) = guard.as_ref() {
+            camera.push_rgb_frame(width, height, rgb)?;
+        }
+    }
+    Ok(())
 }
 
 /// Preview thread: pull newest frame, run inference, emit telemetry.
@@ -1678,5 +1737,17 @@ mod tests {
         assert!(validate_patient_id(&"x".repeat(1501)).is_err());
         // Firestore rejects ids of the form `__…__` as reserved.
         assert!(validate_patient_id("__probe__").is_err());
+    }
+
+    #[test]
+    fn decodes_raw_rgba_frame_header_and_pixels() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&2u32.to_le_bytes());
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        payload.extend_from_slice(&[1, 2, 3, 255, 4, 5, 6, 128]);
+        let (w, h, rgb) = decode_raw_rgba_frame(&payload).expect("valid frame");
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(rgb, vec![1, 2, 3, 4, 5, 6]);
+        assert!(decode_raw_rgba_frame(&[0, 1]).is_err());
     }
 }

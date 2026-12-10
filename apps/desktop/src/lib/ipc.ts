@@ -300,6 +300,19 @@ export const movementPhases = () => call<MovementPhase[]>("movement_phases");
 
 export const startPreview = (deviceIndex?: number, poseId?: string) =>
   call<PreviewStatus>("start_preview", { deviceIndex, poseId });
+export const startExternalPreview = (
+  humanName?: string,
+  description?: string,
+  poseId?: string,
+) => call<PreviewStatus>("start_external_preview", { humanName, description, poseId });
+export const pushPreviewFrame = (payload: Uint8Array) => {
+  if (!isTauri()) {
+    return Promise.reject(
+      new Error("The native engine is unavailable: run `pnpm tauri dev` to launch the desktop app."),
+    );
+  }
+  return invoke<void>("push_preview_frame", payload);
+};
 export const stopPreview = () => call<PreviewStatus>("stop_preview");
 export const setPreviewPose = (poseId: string) =>
   call<void>("set_preview_pose", { poseId });

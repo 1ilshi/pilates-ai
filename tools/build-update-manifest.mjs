@@ -25,13 +25,35 @@ const DEFAULT_BASE =
   "https://github.com/1ilshi/pilates-ai/releases/latest/download";
 
 /**
- * Oldest version that can still talk to the current schema.
- *
- * Raise this only for a change that is genuinely incompatible with older
- * clients — never because a new version exists. If enforcement is ever added,
- * this value decides who is forced to update.
+ * Oldest version that can still talk to the current schema. Used as the floor
+ * when a release is published with UPDATE_POLICY=optional.
  */
 const MINIMUM_SUPPORTED = "2.0.0";
+
+/**
+ * Decide `channel.json`'s `minimum`, which the desktop app enforces: a build
+ * below it shows a blocking "Update required" screen (see
+ * apps/desktop/src-tauri/src/update_policy.rs).
+ *
+ * - MINIMUM_VERSION set: use it exactly (for example, force only builds older
+ *   than 2.5.0 while releasing 2.6.0).
+ * - UPDATE_POLICY=optional: keep the schema floor, so the update is a prompt.
+ * - Otherwise (the default): this release's own version, so every older
+ *   build must update before it can be used again.
+ *
+ * Empty strings count as unset, because GitHub passes an undefined repository
+ * variable as "".
+ */
+export function chooseMinimum(version, env = process.env) {
+  const explicit = (env.MINIMUM_VERSION ?? "").trim();
+  if (explicit) return explicit;
+  const policy = (env.UPDATE_POLICY ?? "").trim().toLowerCase();
+  if (policy === "optional") return MINIMUM_SUPPORTED;
+  if (policy && policy !== "required") {
+    throw new Error(`UPDATE_POLICY must be "required" or "optional", got "${policy}"`);
+  }
+  return version;
+}
 
 /**
  * Map an artifact to a Tauri updater platform key.
@@ -213,14 +235,15 @@ function main() {
   console.log(`wrote ${out} (version ${version}, ${Object.keys(platforms).length} platform(s))`);
 
   // `channel.json` is the policy file, separate from the artifact list: it
-  // records the oldest version still supported. It must NOT track the release:
-  // defaulting it to the new version would raise the floor on every release and
-  // turn an ordinary update into a forced one. It stays at the schema floor
-  // until someone deliberately raises it with MINIMUM_VERSION.
+  // records the oldest version still allowed to run (see chooseMinimum).
+  // `platforms` lists what this release can install: the app only blocks a
+  // build whose OS has an installer here, so a Windows-only release never
+  // locks out a Mac it cannot update.
   const channel = {
-    schema_version: 1,
+    schema_version: 2,
     latest: version,
-    minimum: process.env.MINIMUM_VERSION ?? MINIMUM_SUPPORTED,
+    minimum: chooseMinimum(version),
+    platforms: Object.keys(platforms).sort(),
     updated_at: new Date().toISOString(),
   };
   const channelPath = join(outDir, "channel.json");
@@ -228,4 +251,7 @@ function main() {
   console.log(`wrote ${channelPath} (minimum ${channel.minimum})`);
 }
 
-main();
+// Run only as a script, so tests can import chooseMinimum.
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main();
+}

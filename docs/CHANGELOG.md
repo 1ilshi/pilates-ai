@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.5.0 — 2026-12-12
+
+- **Mandatory update enforcement.** Releases now publish a `channel.json` policy
+  (schema v2) recording `minimum` and supported `platforms`, with releases
+  mandatory by default (`UPDATE_POLICY=optional` or `MINIMUM_VERSION` can
+  override this in repository variables). When a workstation build is older
+  than `minimum` for its platform, a blocking "Update required" screen replaces
+  the app until it updates, cached locally so offline starts stay blocked while
+  never interrupting an active capture session.
+- **Multi-OS release packaging.** Re-enabled macOS (`macos-arm64`) and Linux
+  (`linux-x64`) builds alongside Windows (`windows-x64`) in the desktop release
+  workflow.
+
 ## 2.4.5 — 2026-12-11
 
 - **Virtual cameras and local video files are supported for capture.**

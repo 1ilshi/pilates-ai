@@ -1415,9 +1415,15 @@ git push origin v2.x.x && git push origin v2.5.0
 ```
 
 The tag triggers the three-OS matrix (~19 minutes end to end), publishes the GitHub
-release, builds the manifests, and verifies every URL resolves. `MINIMUM_VERSION` in
-`tools/build-update-manifest.mjs` raises the floor in `channel.json` — set it only for a
-genuinely incompatible change.
+release, builds the manifests, and verifies every URL resolves.
+
+**Every release is a mandatory update by default.** `channel.json`'s `minimum` is set to
+the new version, and any desktop build below it (the first build to include enforcement, and every one
+after it) shows a blocking "Update required" screen until it updates. The block never
+interrupts a recording, and it only applies on an OS the release ships an installer for.
+To change this for a release, set a repository variable before tagging (Settings → Secrets
+and variables → Actions → Variables): `UPDATE_POLICY=optional` makes the update a prompt
+again, and `MINIMUM_VERSION=2.5.0` blocks only builds older than that version.
 
 ### 17.3 Adding a user
 

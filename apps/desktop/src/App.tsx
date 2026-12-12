@@ -24,6 +24,7 @@ import { ActiveCapturePage } from "./pages/ActiveCapturePage";
 import { SessionDetailPage } from "./pages/SessionDetailPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { AccessGate } from "./components/AccessGate";
+import { ForceUpdateGate } from "./components/ForceUpdateGate";
 import { TitleBar } from "./components/TitleBar";
 import {
   authSignOut,
@@ -135,7 +136,8 @@ export function App() {
   // Push queued sessions and refresh the roster whenever the network allows.
   const sync = useAutoSync();
 
-  // Check-only update prompt; suppressed while the capture tab is open so a
+  // Update check: a prompt normally, a blocking screen when the release marks
+  // this version unsupported. Suppressed while the capture tab is open so a
   // restart can never interrupt a recording.
   const update = useUpdate(isTauri() && tab !== "capture");
 
@@ -293,6 +295,12 @@ export function App() {
         Starting…
       </div>
     );
+  }
+
+  // A mandatory update blocks everything, sign-in included. The check is
+  // paused on the capture tab, so this never interrupts a recording.
+  if (update.required) {
+    return <ForceUpdateGate update={update} />;
   }
 
   if (access === "required") {

@@ -230,10 +230,17 @@ jobs:
         run: ls -lh dist
 
       # Produces latest.json (what the app downloads) and channel.json (the
-      # minimum supported version). Raises `minimum` only when MINIMUM_VERSION
-      # is set, which should happen only for a genuinely incompatible change.
+      # minimum version allowed to run, which the app enforces with a blocking
+      # "Update required" screen). By default every release is mandatory:
+      # `minimum` is this release's version. Override with repository
+      # variables (Settings > Secrets and variables > Actions > Variables):
+      #   UPDATE_POLICY=optional  -> the update is a prompt, not a block
+      #   MINIMUM_VERSION=2.5.0   -> block only builds older than 2.5.0
       - name: Build update manifests
         shell: bash
+        env:
+          UPDATE_POLICY: ${{ vars.UPDATE_POLICY }}
+          MINIMUM_VERSION: ${{ vars.MINIMUM_VERSION }}
         run: |
           set -o pipefail
           log="$RUNNER_TEMP/manifest.log"

@@ -16,6 +16,7 @@ mod rep_tracker;
 mod session;
 mod state;
 mod telemetry;
+mod update_policy;
 
 use tauri::Manager;
 
@@ -140,6 +141,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            update_policy::update_policy,
             commands::list_cameras,
             commands::capture_status,
             commands::open_portal,

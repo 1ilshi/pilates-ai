@@ -292,6 +292,24 @@ export const authSignOut = () => call<void>("auth_sign_out");
 export const openPortal = () => call<void>("open_portal");
 /** Open any https URL in the default browser (used by the pairing screen). */
 export const openExternal = (url: string) => call<void>("open_external", { url });
+
+/** Mandatory-update policy, from the release's `channel.json`. */
+export interface UpdatePolicy {
+  /** Version of this build. */
+  current: string;
+  latest: string | null;
+  /** Oldest version still allowed to run. */
+  minimum: string | null;
+  /** True when this build is below `minimum` and must not be used. */
+  required: boolean;
+  source: "network" | "cache" | "none";
+}
+
+/** Never fails: an unreachable policy reports `required: false`. */
+export const updatePolicy = () => call<UpdatePolicy>("update_policy");
+
+/** Where clinics can download an installer by hand. */
+export const RELEASES_URL = "https://github.com/1ilshi/pilates-ai/releases/latest";
 export const captureStatus = () => call<CaptureStatus>("capture_status");
 export const engineStatus = () => call<EngineStatus>("engine_status");
 export const movementPhases = () => call<MovementPhase[]>("movement_phases");

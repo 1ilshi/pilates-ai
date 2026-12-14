@@ -35,7 +35,7 @@ export interface UseTauriCaptureResult {
   engineError: string | null;
   busy: boolean;
   native: boolean;
-  start: (sourceOrIndex?: number | CameraSourcePreference, poseId?: string) => Promise<void>;
+  start: (sourceOrIndex?: number | CameraSourcePreference, poseId?: string) => Promise<boolean>;
   stop: () => Promise<void>;
   selectPose: (poseId: string) => Promise<void>;
   refreshCameras: () => Promise<void>;
@@ -55,6 +55,7 @@ export function useTauriCapture(): UseTauriCaptureResult {
   const [engineError, setEngineError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const mounted = useRef(true);
+  const activePreviewRef = useRef(false);
   const pumpRef = useRef<ExternalVideoPump | null>(null);
   const native = isTauri();
 
@@ -87,11 +88,15 @@ export function useTauriCapture(): UseTauriCaptureResult {
       mounted.current = false;
       pumpRef.current?.stop();
       pumpRef.current = null;
+      if (native && activePreviewRef.current) {
+        activePreviewRef.current = false;
+        void stopPreview().catch(() => {});
+      }
       for (const subscription of subscriptions) {
         subscription.then((unlisten) => unlisten()).catch(() => {});
       }
     };
-  }, []);
+  }, [native]);
 
   const refreshCameras = useCallback(async () => {
     if (!native) return;
@@ -108,7 +113,7 @@ export function useTauriCapture(): UseTauriCaptureResult {
   }, [native]);
 
   const start = useCallback(
-    async (sourceOrIndex?: number | CameraSourcePreference, poseId?: string) => {
+    async (sourceOrIndex?: number | CameraSourcePreference, poseId?: string): Promise<boolean> => {
       setBusy(true);
       setEngineError(null);
       pumpRef.current?.stop();
@@ -125,8 +130,13 @@ export function useTauriCapture(): UseTauriCaptureResult {
             source.kind === "native" ? source.index : undefined,
             poseId,
           );
-          if (mounted.current) setStatus(next);
-          return;
+          if (!mounted.current) {
+            void stopPreview().catch(() => {});
+            return false;
+          }
+          activePreviewRef.current = true;
+          setStatus(next);
+          return true;
         }
 
         if (source.kind === "media") {
@@ -136,19 +146,29 @@ export function useTauriCapture(): UseTauriCaptureResult {
               if (mounted.current) setEngineError(message);
             },
           );
+          if (!mounted.current) {
+            prepared.cleanup();
+            return false;
+          }
           try {
             const next = await startExternalPreview(
               source.label,
               "Virtual camera stream",
               poseId,
             );
+            if (!mounted.current) {
+              prepared.cleanup();
+              void stopPreview().catch(() => {});
+              return false;
+            }
             pumpRef.current = prepared.startPumping();
-            if (mounted.current) setStatus(next);
+            activePreviewRef.current = true;
+            setStatus(next);
+            return true;
           } catch (error) {
             prepared.cleanup();
             throw error;
           }
-          return;
         }
 
         const demoVideo = getDemoVideoFile();
@@ -163,16 +183,29 @@ export function useTauriCapture(): UseTauriCaptureResult {
             if (mounted.current) setEngineError(message);
           },
         );
+        if (!mounted.current) {
+          prepared.cleanup();
+          return false;
+        }
         try {
           const next = await startExternalPreview(demoVideo.name, "Local video file", poseId);
+          if (!mounted.current) {
+            prepared.cleanup();
+            void stopPreview().catch(() => {});
+            return false;
+          }
           pumpRef.current = prepared.startPumping();
-          if (mounted.current) setStatus(next);
+          activePreviewRef.current = true;
+          setStatus(next);
+          return true;
         } catch (error) {
           prepared.cleanup();
           throw error;
         }
       } catch (error) {
+        activePreviewRef.current = false;
         if (mounted.current) setEngineError(String(error));
+        return false;
       } finally {
         if (mounted.current) setBusy(false);
       }
@@ -182,6 +215,7 @@ export function useTauriCapture(): UseTauriCaptureResult {
 
   const stop = useCallback(async () => {
     setBusy(true);
+    activePreviewRef.current = false;
     pumpRef.current?.stop();
     pumpRef.current = null;
     try {

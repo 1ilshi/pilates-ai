@@ -1,5 +1,27 @@
 # Changelog
 
+## 2.5.1 — 2026-12-14
+
+- **macOS camera permission & OS compatibility.** Initialize macOS AVFoundation
+  camera authorization via `nokhwa_initialize` before enumerating or opening
+  devices, raise `minimumSystemVersion` to 14.0 to match the bundled ONNX
+  Runtime wheel, report CPU truthfully when CoreML falls back, and surface
+  macOS camera-permission recovery guidance after updates.
+- **Capture stability & clean teardown.** Fix a preview-loop thread leak when
+  starting a recording from live preview by giving each loop its own stop flag
+  and joining it on shutdown, stop native camera preview on leaving the Capture
+  tab, block switching tabs mid-recording, roll back session start if camera
+  open fails, and only probe WebView `getUserMedia` labels when clicking
+  **Check cameras** in Settings.
+- **Windows browser launch & runtime hints.** Open external/portal links on
+  Windows via `ShellExecuteW` directly (eliminating the `cmd.exe` console flash
+  and `&` URL truncation) and add an actionable Visual C++ Redistributable hint
+  when ONNX Runtime fails to initialize.
+- **Window chrome & UI responsiveness.** Add the custom title bar to the
+  startup, sign-in, and pairing screens, move blocking camera, model-load,
+  auth, and sync commands off Tauri's main thread, and update Vite build env
+  detection for Tauri v2.
+
 ## 2.5.0 — 2026-12-12
 
 - **Mandatory update enforcement.** Releases now publish a `channel.json` policy

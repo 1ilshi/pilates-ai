@@ -43,6 +43,7 @@ import {
 export interface ActiveCapturePageProps {
   patient: PatientRecord | null;
   onSessionComplete: (document: Record<string, unknown>) => void;
+  onRecordingChange?: (recording: boolean) => void;
 }
 
 const PHASE_TONE: Record<string, string> = {
@@ -54,7 +55,11 @@ const PHASE_TONE: Record<string, string> = {
   rep_completed: "success",
 } as const;
 
-export function ActiveCapturePage({ patient, onSessionComplete }: ActiveCapturePageProps) {
+export function ActiveCapturePage({
+  patient,
+  onSessionComplete,
+  onRecordingChange,
+}: ActiveCapturePageProps) {
   const native = isTauri();
   const {
     frame,
@@ -74,6 +79,14 @@ export function ActiveCapturePage({ patient, onSessionComplete }: ActiveCaptureP
   const [poseId, setPoseId] = useState<string>("pose1");
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [muted, setMuted] = useState(false);
+
+  useEffect(() => {
+    onRecordingChange?.(sessionId !== null);
+  }, [sessionId, onRecordingChange]);
+
+  useEffect(() => {
+    return () => onRecordingChange?.(false);
+  }, [onRecordingChange]);
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [finishing, setFinishing] = useState(false);
   const [capture, setCapture] = useState<CaptureStatus | null>(null);
@@ -200,13 +213,17 @@ export function ActiveCapturePage({ patient, onSessionComplete }: ActiveCaptureP
       return;
     }
     setSessionError(null);
+    // Open the video source first so a missing camera or permission denial
+    // never leaves an active session stuck in the recording UI.
+    const started = await start(source, poseId);
+    if (!started) return;
     try {
       const id = await startSession(patient.id, poseId);
       setSessionId(id);
       lastRepRef.current = 0;
-      await start(source, poseId);
     } catch (error) {
       setSessionError(String(error));
+      await stop();
     }
   };
 

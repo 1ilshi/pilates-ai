@@ -6,12 +6,13 @@
 //! to the React shell at capture cadence.
 
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::biomechanics::{MovementPhase, RepFsm};
 use crate::camera::{self, CameraDescriptor};
@@ -21,7 +22,19 @@ use crate::inference::{ExecutionProviderKind, InferenceEngine, InferenceOutput};
 use crate::outbox::{OutboxStats, StoredPatient, StoredSession};
 use crate::pose_config::{find_config_file, PoseDefinition, PoseDefinitionDocument};
 use crate::session::{mean_confidence, primary_angle_from_detection, CaptureSession, ClinicalSessionDocument};
-use crate::state::AppState;
+use crate::state::{AppState, PreviewTask};
+
+/// Run blocking camera, inference, filesystem or network work off Tauri's
+/// command executor so UI IPC calls never stall the window.
+async fn run_blocking<T, F>(work: F) -> EngineResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> EngineResult<T> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|error| EngineError::Storage(format!("background task failed: {error}")))?
+}
 
 // ---------------------------------------------------------------------------
 // DTOs
@@ -360,7 +373,7 @@ pub struct CaptureStatus {
 
 #[tauri::command]
 pub fn capture_status(state: State<'_, AppState>) -> CaptureStatus {
-    let preview_running = state.preview_running.load(Ordering::Relaxed);
+    let preview_running = state.is_preview_running();
 
     let engine_available = state
         .engine
@@ -405,12 +418,11 @@ pub fn capture_status(state: State<'_, AppState>) -> CaptureStatus {
 }
 
 #[tauri::command]
-pub fn list_cameras() -> EngineResult<Vec<CameraDescriptor>> {
-    camera::list_cameras()
+pub async fn list_cameras() -> EngineResult<Vec<CameraDescriptor>> {
+    run_blocking(camera::list_cameras).await
 }
 
-#[tauri::command]
-pub fn engine_status(state: State<'_, AppState>) -> EngineStatus {
+fn engine_status_inner(state: &AppState) -> EngineStatus {
     // Warm the engine on the first status check so the readiness indicator
     // reflects a real model load. Without this the dot stayed red until a
     // recording/preview started, because the engine is otherwise loaded lazily
@@ -481,6 +493,40 @@ pub fn engine_status(state: State<'_, AppState>) -> EngineStatus {
 }
 
 #[tauri::command]
+pub async fn engine_status(app: AppHandle) -> EngineStatus {
+    let fallback = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        engine_status_inner(&state)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        let state = fallback.state::<AppState>();
+        EngineStatus {
+            inference_available: false,
+            runtime_found: crate::inference::runtime_available(),
+            provider: "unavailable".to_string(),
+            detail: "ONNX Runtime check failed".to_string(),
+            poses: state
+                .pose_definitions
+                .poses
+                .values()
+                .map(|pose| PoseSummary {
+                    pose_id: pose.pose_id.clone(),
+                    display_name: pose.display_name.clone(),
+                    keypoint_count: pose.keypoint_count,
+                    target_angle: pose.target_rom.target,
+                    hold_seconds: pose.hold_seconds,
+                    model_version: resolve_model(&pose.pose_id).ok().map(|(_, _, _, v, _)| v),
+                })
+                .collect(),
+            cloud_sync_enabled: false,
+            bucket_configured: !state.bucket().is_empty(),
+        }
+    })
+}
+
+#[tauri::command]
 pub fn get_pose_definitions(state: State<'_, AppState>) -> PoseDefinitionDocument {
     state.pose_definitions.clone()
 }
@@ -491,14 +537,19 @@ pub fn get_pose_definitions(state: State<'_, AppState>) -> PoseDefinitionDocumen
 
 fn start_preview_with_handle(
     app: AppHandle,
-    state: &State<'_, AppState>,
+    state: &AppState,
     handle: camera::CameraHandle,
     pose_id: Option<String>,
 ) -> EngineResult<PreviewStatus> {
     let device = handle.device().clone();
 
-    if let Ok(mut guard) = state.camera.lock() {
-        *guard = Some(handle);
+    let old_camera = state
+        .camera
+        .lock()
+        .map_err(|_| EngineError::Camera("camera lock poisoned".into()))?
+        .replace(handle);
+    if let Some(mut old) = old_camera {
+        old.stop();
     }
 
     let pose = pose_id.or_else(|| {
@@ -513,18 +564,40 @@ fn start_preview_with_handle(
         *guard = pose.clone();
     }
 
-    state.preview_running.store(true, Ordering::SeqCst);
+    // Allocate a fresh flag per loop so a stopped preview thread can never
+    // observe a subsequent start flipping a shared flag back to true.
+    let running = Arc::new(AtomicBool::new(true));
+    let loop_running = Arc::clone(&running);
+    let preview_pose = Arc::clone(&state.preview_pose);
+    let app_handle = app;
 
-    let running = std::sync::Arc::clone(&state.preview_running);
-    let preview_pose = std::sync::Arc::clone(&state.preview_pose);
-    let app_handle = app.clone();
-
-    std::thread::Builder::new()
+    let join_handle = match std::thread::Builder::new()
         .name("pilates-preview".into())
         .spawn(move || {
-            preview_loop(app_handle, running, preview_pose);
-        })
-        .map_err(|e| EngineError::Camera(format!("cannot spawn preview thread: {e}")))?;
+            preview_loop(app_handle, loop_running, preview_pose);
+        }) {
+        Ok(join_handle) => join_handle,
+        Err(error) => {
+            if let Ok(mut guard) = state.camera.lock() {
+                if let Some(mut installed) = guard.take() {
+                    drop(guard);
+                    installed.stop();
+                }
+            }
+            return Err(EngineError::Camera(format!(
+                "cannot spawn preview thread: {error}"
+            )));
+        }
+    };
+
+    let old_task = state
+        .preview_task
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.replace(PreviewTask::new(running, join_handle)));
+    if let Some(mut old) = old_task {
+        old.stop();
+    }
 
     Ok(PreviewStatus {
         running: true,
@@ -536,33 +609,39 @@ fn start_preview_with_handle(
 }
 
 #[tauri::command]
-pub fn start_preview(
+pub async fn start_preview(
     app: AppHandle,
-    state: State<'_, AppState>,
     device_index: Option<u32>,
     pose_id: Option<String>,
 ) -> EngineResult<PreviewStatus> {
-    stop_preview_inner(&state)?;
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        stop_preview_inner(&state)?;
 
-    let handle = camera::start(device_index.unwrap_or(0))?;
-    start_preview_with_handle(app, &state, handle, pose_id)
+        let handle = camera::start(device_index.unwrap_or(0))?;
+        start_preview_with_handle(app.clone(), &state, handle, pose_id)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn start_external_preview(
+pub async fn start_external_preview(
     app: AppHandle,
-    state: State<'_, AppState>,
     human_name: Option<String>,
     description: Option<String>,
     pose_id: Option<String>,
 ) -> EngineResult<PreviewStatus> {
-    stop_preview_inner(&state)?;
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        stop_preview_inner(&state)?;
 
-    let handle = camera::start_external(
-        human_name.unwrap_or_else(|| "Virtual camera".into()),
-        description.unwrap_or_else(|| "WebView video stream".into()),
-    );
-    start_preview_with_handle(app, &state, handle, pose_id)
+        let handle = camera::start_external(
+            human_name.unwrap_or_else(|| "Virtual camera".into()),
+            description.unwrap_or_else(|| "WebView video stream".into()),
+        );
+        start_preview_with_handle(app.clone(), &state, handle, pose_id)
+    })
+    .await
 }
 
 /// Decode an 8-byte `[width_le, height_le]` header followed by packed RGBA8 pixels.
@@ -601,11 +680,9 @@ pub fn push_preview_frame(
 /// Preview thread: pull newest frame, run inference, emit telemetry.
 fn preview_loop(
     app: AppHandle,
-    running: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    preview_pose: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    running: Arc<AtomicBool>,
+    preview_pose: Arc<std::sync::Mutex<Option<String>>>,
 ) {
-    use tauri::Manager;
-
     let frame_interval = Duration::from_millis(33);
     let mut fsm: Option<(String, RepFsm)> = None;
     let mut frame_index: i64 = 0;
@@ -763,25 +840,42 @@ fn preview_loop(
 }
 
 fn stop_preview_inner(state: &AppState) -> EngineResult<()> {
-    state.preview_running.store(false, Ordering::SeqCst);
-    if let Ok(mut guard) = state.camera.lock() {
-        if let Some(mut handle) = guard.take() {
-            handle.stop();
-        }
+    // Take and drop mutex guards before joining so neither preview_loop nor
+    // status pollers can contend with thread shutdown.
+    let task = state
+        .preview_task
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take());
+    if let Some(mut task) = task {
+        task.stop();
+    }
+
+    let handle = state
+        .camera
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take());
+    if let Some(mut handle) = handle {
+        handle.stop();
     }
     Ok(())
 }
 
 #[tauri::command]
-pub fn stop_preview(state: State<'_, AppState>) -> EngineResult<PreviewStatus> {
-    stop_preview_inner(&state)?;
-    Ok(PreviewStatus {
-        running: false,
-        device: None,
-        pose_id: None,
-        provider: "idle".into(),
-        inference_available: true,
+pub async fn stop_preview(app: AppHandle) -> EngineResult<PreviewStatus> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        stop_preview_inner(&state)?;
+        Ok(PreviewStatus {
+            running: false,
+            device: None,
+            pose_id: None,
+            provider: "idle".into(),
+            inference_available: true,
+        })
     })
+    .await
 }
 
 #[tauri::command]
@@ -1035,14 +1129,18 @@ const PORTAL_LOGIN_START: &str =
 /// to the plain portal, which has its own sign-in screen — a broken handoff must
 /// never block analysis.
 #[tauri::command]
-pub fn open_portal(state: State<'_, AppState>) -> EngineResult<()> {
-    match portal_handoff_url(&state) {
-        Ok(url) => open_url(&url),
-        Err(error) => {
-            eprintln!("[pilates] portal handoff unavailable ({error}); opening the portal");
-            open_url(PORTAL_URL)
+pub async fn open_portal(app: AppHandle) -> EngineResult<()> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        match portal_handoff_url(&state) {
+            Ok(url) => open_url(&url),
+            Err(error) => {
+                eprintln!("[pilates] portal handoff unavailable ({error}); opening the portal");
+                open_url(PORTAL_URL)
+            }
         }
-    }
+    })
+    .await
 }
 
 /// Ask the login service for a code and build the `/auth` URL.
@@ -1095,6 +1193,23 @@ fn portal_handoff_url(state: &AppState) -> EngineResult<String> {
     Ok(format!("{PORTAL_URL}/auth#code={code}"))
 }
 
+fn validate_external_url(url: &str) -> EngineResult<()> {
+    if !url.starts_with("https://") {
+        return Err(EngineError::Invalid(
+            "only https URLs can be opened".to_string(),
+        ));
+    }
+    if url.len() <= "https://".len() {
+        return Err(EngineError::Invalid("URL host is missing".to_string()));
+    }
+    if url.chars().any(|ch| ch == '\0' || ch.is_control()) {
+        return Err(EngineError::Invalid(
+            "URL contains invalid control characters".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Open an arbitrary URL in the user's default browser.
 ///
 /// Used by the pairing screen, which has to open `/pair?code=…`. The front end
@@ -1103,25 +1218,59 @@ fn portal_handoff_url(state: &AppState) -> EngineResult<String> {
 /// the button silently did nothing. Going through Rust keeps one code path for
 /// every platform and needs no plugin permission.
 #[tauri::command]
-pub fn open_external(url: String) -> EngineResult<()> {
-    if !url.starts_with("https://") {
-        return Err(EngineError::Invalid(
-            "only https URLs can be opened".to_string(),
-        ));
-    }
-    open_url(&url)
+pub async fn open_external(url: String) -> EngineResult<()> {
+    validate_external_url(&url)?;
+    run_blocking(move || open_url(&url)).await
 }
 
 fn open_url(url: &str) -> EngineResult<()> {
     #[cfg(target_os = "windows")]
     {
-        // `start` treats its first quoted argument as a window title, hence "".
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn()
-            .map_err(|error| {
-                EngineError::Storage(format!("cannot open the browser: {error}"))
-            })?;
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr;
+
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut std::ffi::c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> *mut std::ffi::c_void;
+        }
+
+        if url.contains('\0') {
+            return Err(EngineError::Invalid("URL contains a NUL byte".into()));
+        }
+
+        // Invoke ShellExecuteW directly so we never spawn `cmd.exe` (which
+        // flashes a console window and treats `&` in query strings as a command
+        // separator).
+        let operation: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+        let file: Vec<u16> = OsStr::new(url).encode_wide().chain(Some(0)).collect();
+        const SW_SHOWNORMAL: i32 = 1;
+
+        // SAFETY: `operation` and `file` are valid NUL-terminated UTF-16 buffers
+        // that remain alive for the duration of the synchronous Win32 call.
+        let result = unsafe {
+            ShellExecuteW(
+                ptr::null_mut(),
+                operation.as_ptr(),
+                file.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (result as isize) <= 32 {
+            return Err(EngineError::Storage(format!(
+                "cannot open the browser (ShellExecuteW returned {})",
+                result as isize
+            )));
+        }
         return Ok(());
     }
 
@@ -1280,25 +1429,29 @@ pub fn outbox_stats(state: State<'_, AppState>) -> EngineResult<OutboxStats> {
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub fn sync_now(state: State<'_, AppState>) -> EngineResult<SyncReport> {
-    let mut cloud_guard = state
-        .cloud
-        .lock()
-        .map_err(|_| EngineError::Sync("cloud lock poisoned".into()))?;
+pub async fn sync_now(app: AppHandle) -> EngineResult<SyncReport> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut cloud_guard = state
+            .cloud
+            .lock()
+            .map_err(|_| EngineError::Sync("cloud lock poisoned".into()))?;
 
-    let Some(cloud) = cloud_guard.as_mut() else {
-        return Ok(SyncReport {
-            enabled: false,
-            ..Default::default()
-        });
-    };
+        let Some(cloud) = cloud_guard.as_mut() else {
+            return Ok(SyncReport {
+                enabled: false,
+                ..Default::default()
+            });
+        };
 
-    let mut outbox = state
-        .outbox
-        .lock()
-        .map_err(|_| EngineError::Storage("outbox lock poisoned".into()))?;
+        let mut outbox = state
+            .outbox
+            .lock()
+            .map_err(|_| EngineError::Storage("outbox lock poisoned".into()))?;
 
-    Ok(cloud.flush(&mut outbox, 50))
+        Ok(cloud.flush(&mut outbox, 50))
+    })
+    .await
 }
 
 /// Pull the patient roster from Firestore into the local store.
@@ -1307,37 +1460,41 @@ pub fn sync_now(state: State<'_, AppState>) -> EngineResult<SyncReport> {
 /// elsewhere (including the 18 that predate this application) would otherwise
 /// never appear.
 #[tauri::command]
-pub fn sync_pull_patients(state: State<'_, AppState>) -> EngineResult<crate::cloud_sync::PullReport> {
-    let mut cloud_guard = state
-        .cloud
-        .lock()
-        .map_err(|_| EngineError::Sync("cloud lock poisoned".into()))?;
+pub async fn sync_pull_patients(app: AppHandle) -> EngineResult<crate::cloud_sync::PullReport> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut cloud_guard = state
+            .cloud
+            .lock()
+            .map_err(|_| EngineError::Sync("cloud lock poisoned".into()))?;
 
-    let Some(cloud) = cloud_guard.as_mut() else {
-        return Ok(crate::cloud_sync::PullReport {
-            enabled: false,
-            ..Default::default()
-        });
-    };
+        let Some(cloud) = cloud_guard.as_mut() else {
+            return Ok(crate::cloud_sync::PullReport {
+                enabled: false,
+                ..Default::default()
+            });
+        };
 
-    let mut outbox = state
-        .outbox
-        .lock()
-        .map_err(|_| EngineError::Storage("outbox lock poisoned".into()))?;
+        let mut outbox = state
+            .outbox
+            .lock()
+            .map_err(|_| EngineError::Storage("outbox lock poisoned".into()))?;
 
-    let mut report = cloud.pull_patients(&mut outbox)?;
-    // Sessions recorded on other workstations arrive on the same cycle.
-    report.sessions_imported = match cloud.pull_sessions(&mut outbox) {
-        Ok(imported) => imported,
-        Err(error) => {
-            // Reported, not just logged: a failed session pull looks exactly
-            // like "no new sessions" and a release build has no console.
-            eprintln!("[pilates] session pull failed: {error}");
-            report.error = Some(format!("session pull failed: {error}"));
-            0
-        }
-    };
-    Ok(report)
+        let mut report = cloud.pull_patients(&mut outbox)?;
+        // Sessions recorded on other workstations arrive on the same cycle.
+        report.sessions_imported = match cloud.pull_sessions(&mut outbox) {
+            Ok(imported) => imported,
+            Err(error) => {
+                // Reported, not just logged: a failed session pull looks exactly
+                // like "no new sessions" and a release build has no console.
+                eprintln!("[pilates] session pull failed: {error}");
+                report.error = Some(format!("session pull failed: {error}"));
+                0
+            }
+        };
+        Ok(report)
+    })
+    .await
 }
 
 /// Ask the cloud whether anything changed elsewhere.
@@ -1346,74 +1503,90 @@ pub fn sync_pull_patients(state: State<'_, AppState>) -> EngineResult<crate::clo
 /// `false` when the marker is missing (function not deployed) or the change was
 /// this workstation's own upload.
 #[tauri::command]
-pub fn sync_check_remote(state: State<'_, AppState>) -> EngineResult<bool> {
-    let mut cloud_guard = state
-        .cloud
-        .lock()
-        .map_err(|_| EngineError::Sync("cloud lock poisoned".into()))?;
+pub async fn sync_check_remote(app: AppHandle) -> EngineResult<bool> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut cloud_guard = state
+            .cloud
+            .lock()
+            .map_err(|_| EngineError::Sync("cloud lock poisoned".into()))?;
 
-    let Some(cloud) = cloud_guard.as_mut() else {
-        return Ok(false);
-    };
-    cloud.remote_changed()
+        let Some(cloud) = cloud_guard.as_mut() else {
+            return Ok(false);
+        };
+        cloud.remote_changed()
+    })
+    .await
 }
 
 /// Clinical comments for a patient, newest first.
 #[tauri::command]
-pub fn list_comments(
-    state: State<'_, AppState>,
+pub async fn list_comments(
+    app: AppHandle,
     patient_id: String,
 ) -> EngineResult<Vec<crate::cloud_sync::CommentRecord>> {
-    let mut cloud_guard = state
-        .cloud
-        .lock()
-        .map_err(|_| EngineError::Sync("cloud lock poisoned".into()))?;
-    let Some(cloud) = cloud_guard.as_mut() else {
-        return Ok(Vec::new());
-    };
-    cloud.list_comments(&patient_id)
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut cloud_guard = state
+            .cloud
+            .lock()
+            .map_err(|_| EngineError::Sync("cloud lock poisoned".into()))?;
+        let Some(cloud) = cloud_guard.as_mut() else {
+            return Ok(Vec::new());
+        };
+        cloud.list_comments(&patient_id)
+    })
+    .await
 }
 
 /// Append a comment. Cloud-only by design: a note a colleague may read from
 /// another workstation, not session telemetry that must survive offline.
 #[tauri::command]
-pub fn add_comment(
-    state: State<'_, AppState>,
+pub async fn add_comment(
+    app: AppHandle,
     patient_id: String,
     text: String,
 ) -> EngineResult<crate::cloud_sync::CommentRecord> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Err(EngineError::Invalid("a comment cannot be empty".into()));
-    }
-    let mut cloud_guard = state
-        .cloud
-        .lock()
-        .map_err(|_| EngineError::Sync("cloud lock poisoned".into()))?;
-    let Some(cloud) = cloud_guard.as_mut() else {
-        return Err(EngineError::Sync(
-            "cloud sync is not configured on this workstation".into(),
-        ));
-    };
-    cloud.add_comment(&patient_id, trimmed)
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(EngineError::Invalid("a comment cannot be empty".into()));
+        }
+        let mut cloud_guard = state
+            .cloud
+            .lock()
+            .map_err(|_| EngineError::Sync("cloud lock poisoned".into()))?;
+        let Some(cloud) = cloud_guard.as_mut() else {
+            return Err(EngineError::Sync(
+                "cloud sync is not configured on this workstation".into(),
+            ));
+        };
+        cloud.add_comment(&patient_id, trimmed)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn delete_comment(
-    state: State<'_, AppState>,
+pub async fn delete_comment(
+    app: AppHandle,
     patient_id: String,
     comment_id: String,
 ) -> EngineResult<()> {
-    let mut cloud_guard = state
-        .cloud
-        .lock()
-        .map_err(|_| EngineError::Sync("cloud lock poisoned".into()))?;
-    let Some(cloud) = cloud_guard.as_mut() else {
-        return Err(EngineError::Sync(
-            "cloud sync is not configured on this workstation".into(),
-        ));
-    };
-    cloud.delete_comment(&patient_id, &comment_id)
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut cloud_guard = state
+            .cloud
+            .lock()
+            .map_err(|_| EngineError::Sync("cloud lock poisoned".into()))?;
+        let Some(cloud) = cloud_guard.as_mut() else {
+            return Err(EngineError::Sync(
+                "cloud sync is not configured on this workstation".into(),
+            ));
+        };
+        cloud.delete_comment(&patient_id, &comment_id)
+    })
+    .await
 }
 
 /// Sign this workstation in with a clinic account.
@@ -1422,50 +1595,54 @@ pub fn delete_comment(
 /// stored credential is the same refresh token pairing produces, so everything
 /// downstream (sync, token refresh, the "signed in again" recovery) is shared.
 #[tauri::command]
-pub fn auth_sign_in(
-    state: State<'_, AppState>,
+pub async fn auth_sign_in(
+    app: AppHandle,
     email: String,
     password: String,
 ) -> EngineResult<()> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| EngineError::Sync(format!("sign-in client: {e}")))?;
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let client = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .map_err(|e| EngineError::Sync(format!("sign-in client: {e}")))?;
 
-    // A clean install has no `cloud.json` yet, so fall back to the public
-    // identifiers the deployment ships with — the same values pairing uses.
-    let api_key = CloudConfig::load()
-        .map(|config| config.api_key)
-        .filter(|key| !key.is_empty())
-        .unwrap_or_else(|| crate::pairing::DEFAULT_API_KEY.to_string());
+        // A clean install has no `cloud.json` yet, so fall back to the public
+        // identifiers the deployment ships with — the same values pairing uses.
+        let api_key = CloudConfig::load()
+            .map(|config| config.api_key)
+            .filter(|key| !key.is_empty())
+            .unwrap_or_else(|| crate::pairing::DEFAULT_API_KEY.to_string());
 
-    crate::pairing::sign_in(
-        &client,
-        &api_key,
-        &email,
-        &password,
-        &crate::cloud_sync::patient_origin(),
-    )?;
+        crate::pairing::sign_in(
+            &client,
+            &api_key,
+            &email,
+            &password,
+            &crate::cloud_sync::patient_origin(),
+        )?;
 
-    // The sync client is built once at startup. On a clean install it was
-    // `None` then, because there was no project config; sign-in has just
-    // written one. Attach it now so the first session can upload without a
-    // restart. A failure here is not a sign-in failure — the credential is
-    // already saved and the next launch retries.
-    if let Err(error) = initialise_cloud_sync(&state) {
-        eprintln!("[pilates] signed in, but cloud sync did not start: {error}");
-    }
-
-    // A previous account's ID token may still be cached. Drop it so the next
-    // sync reads the credential that was just written, instead of continuing as
-    // whoever was signed in before.
-    if let Ok(mut guard) = state.cloud.lock() {
-        if let Some(cloud) = guard.as_mut() {
-            cloud.forget_token();
+        // The sync client is built once at startup. On a clean install it was
+        // `None` then, because there was no project config; sign-in has just
+        // written one. Attach it now so the first session can upload without a
+        // restart. A failure here is not a sign-in failure — the credential is
+        // already saved and the next launch retries.
+        if let Err(error) = initialise_cloud_sync(&state) {
+            eprintln!("[pilates] signed in, but cloud sync did not start: {error}");
         }
-    }
 
-    Ok(())
+        // A previous account's ID token may still be cached. Drop it so the next
+        // sync reads the credential that was just written, instead of continuing as
+        // whoever was signed in before.
+        if let Ok(mut guard) = state.cloud.lock() {
+            if let Some(cloud) = guard.as_mut() {
+                cloud.forget_token();
+            }
+        }
+
+        Ok(())
+    })
+    .await
 }
 
 /// Remove this workstation's credential and forget the cached token.
@@ -1505,50 +1682,57 @@ pub fn pairing_status() -> PairingStatus {
 
 /// Ask the pairing service for a code to show the user.
 #[tauri::command]
-pub fn pairing_start() -> EngineResult<crate::pairing::PairingStart> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| EngineError::Sync(format!("pairing client: {e}")))?;
-    crate::pairing::start(&client, &crate::cloud_sync::patient_origin())
+pub async fn pairing_start() -> EngineResult<crate::pairing::PairingStart> {
+    run_blocking(move || {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .map_err(|e| EngineError::Sync(format!("pairing client: {e}")))?;
+        crate::pairing::start(&client, &crate::cloud_sync::patient_origin())
+    })
+    .await
 }
 
 /// Poll once. Returns `true` when the workstation is now paired.
 #[tauri::command]
-pub fn pairing_poll(
-    state: State<'_, AppState>,
+pub async fn pairing_poll(
+    app: AppHandle,
     code: String,
     secret: String,
 ) -> EngineResult<bool> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| EngineError::Sync(format!("pairing client: {e}")))?;
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let client = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .map_err(|e| EngineError::Sync(format!("pairing client: {e}")))?;
 
-    let normalised = crate::pairing::normalise_code(&code);
-    match crate::pairing::poll(&client, &normalised, &secret)? {
-        crate::pairing::PollOutcome::Pending => Ok(false),
-        crate::pairing::PollOutcome::Approved(custom_token) => {
-            crate::pairing::exchange_custom_token(
-                &client,
-                crate::pairing::DEFAULT_API_KEY,
-                &custom_token,
-                &crate::cloud_sync::patient_origin(),
-            )?;
-            // Same reason as sign-in: on a clean install the sync client was
-            // built before `cloud.json` existed, so attach it now.
-            if let Err(error) = initialise_cloud_sync(&state) {
-                eprintln!("[pilates] paired, but cloud sync did not start: {error}");
-            }
-            // The workstation may have had another account cached.
-            if let Ok(mut guard) = state.cloud.lock() {
-                if let Some(cloud) = guard.as_mut() {
-                    cloud.forget_token();
+        let normalised = crate::pairing::normalise_code(&code);
+        match crate::pairing::poll(&client, &normalised, &secret)? {
+            crate::pairing::PollOutcome::Pending => Ok(false),
+            crate::pairing::PollOutcome::Approved(custom_token) => {
+                crate::pairing::exchange_custom_token(
+                    &client,
+                    crate::pairing::DEFAULT_API_KEY,
+                    &custom_token,
+                    &crate::cloud_sync::patient_origin(),
+                )?;
+                // Same reason as sign-in: on a clean install the sync client was
+                // built before `cloud.json` existed, so attach it now.
+                if let Err(error) = initialise_cloud_sync(&state) {
+                    eprintln!("[pilates] paired, but cloud sync did not start: {error}");
                 }
+                // The workstation may have had another account cached.
+                if let Ok(mut guard) = state.cloud.lock() {
+                    if let Some(cloud) = guard.as_mut() {
+                        cloud.forget_token();
+                    }
+                }
+                Ok(true)
             }
-            Ok(true)
         }
-    }
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1749,5 +1933,15 @@ mod tests {
         assert_eq!((w, h), (2, 1));
         assert_eq!(rgb, vec![1, 2, 3, 4, 5, 6]);
         assert!(decode_raw_rgba_frame(&[0, 1]).is_err());
+    }
+
+    #[test]
+    fn validates_external_https_urls_only() {
+        assert!(validate_external_url("https://pilates-ai.web.app/pair?code=ABCD&from=app").is_ok());
+        assert!(validate_external_url("http://pilates-ai.web.app").is_err());
+        assert!(validate_external_url("javascript:alert(1)").is_err());
+        assert!(validate_external_url("https://").is_err());
+        assert!(validate_external_url("https://example.com/\0bad").is_err());
+        assert!(validate_external_url("https://example.com/\nbad").is_err());
     }
 }

@@ -68,27 +68,30 @@ export function SettingsPage({ update, engine }: SettingsPageProps) {
   const [cameraError, setCameraError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const checkCameras = useCallback(async () => {
-    if (!native) return;
-    setChecking(true);
-    setCameraError(null);
-    try {
-      const nativeDevices = await listCameras().catch((error) => {
+  const checkCameras = useCallback(
+    async (requestPermission = false) => {
+      if (!native) return;
+      setChecking(true);
+      setCameraError(null);
+      try {
+        const nativeDevices = await listCameras().catch((error) => {
+          setCameraError(String(error));
+          return [] as CameraDescriptor[];
+        });
+        const virtualDevices = await enumerateWebCameras(nativeDevices, { requestPermission });
+        setCameras(nativeDevices);
+        setWebCameras(virtualDevices);
+      } catch (error) {
         setCameraError(String(error));
-        return [] as CameraDescriptor[];
-      });
-      const virtualDevices = await enumerateWebCameras(nativeDevices);
-      setCameras(nativeDevices);
-      setWebCameras(virtualDevices);
-    } catch (error) {
-      setCameraError(String(error));
-    } finally {
-      setChecking(false);
-    }
-  }, [native]);
+      } finally {
+        setChecking(false);
+      }
+    },
+    [native],
+  );
 
   useEffect(() => {
-    void checkCameras();
+    void checkCameras(false);
   }, [checkCameras]);
 
   const totalCameras = cameras.length + webCameras.length;
@@ -156,7 +159,7 @@ export function SettingsPage({ update, engine }: SettingsPageProps) {
           <Button
             variant="outline"
             size="sm"
-            onClick={() => void checkCameras()}
+            onClick={() => void checkCameras(true)}
             disabled={!native || checking}
             loading={checking}
           >
@@ -285,7 +288,7 @@ export function SettingsPage({ update, engine }: SettingsPageProps) {
                 <span className="text-xs text-muted-foreground">
                   {demoFileName
                     ? `Ready: ${demoFileName} (loops automatically at 30 FPS)`
-                    : "Pick an .mp4 or .webm clip to run pose detection on."}
+                    : "Pick an .mp4 (recommended on macOS) or .webm clip to run pose detection on."}
                 </span>
               </div>
             )}

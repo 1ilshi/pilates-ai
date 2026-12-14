@@ -42,6 +42,7 @@ function matchesNativeCamera(label: string, nativeCameras: CameraDescriptor[]): 
  */
 export async function enumerateWebCameras(
   nativeCameras: CameraDescriptor[],
+  options?: { requestPermission?: boolean },
 ): Promise<WebCameraDescriptor[]> {
   if (typeof navigator === "undefined" || !navigator.mediaDevices?.enumerateDevices) {
     return [];
@@ -53,7 +54,9 @@ export async function enumerateWebCameras(
   );
 
   // Browsers withhold device labels until `getUserMedia` has succeeded once.
-  if (hasBlankLabels && navigator.mediaDevices.getUserMedia) {
+  // Only probe on explicit user request so mounting Capture/Settings never
+  // flashes the camera LED or races with native `nokhwa` capture.
+  if (options?.requestPermission && hasBlankLabels && navigator.mediaDevices.getUserMedia) {
     try {
       const probe = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
       for (const track of probe.getTracks()) track.stop();

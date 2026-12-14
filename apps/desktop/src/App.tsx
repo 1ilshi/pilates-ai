@@ -109,6 +109,7 @@ export function App() {
   // actually live in this app, so it must never appear on the Analysis tab.
   const [analysisActive, setAnalysisActive] = useState(false);
   const [confirmAnalysis, setConfirmAnalysis] = useState(false);
+  const [recording, setRecording] = useState(false);
 
   const navigate = (next: Partial<View>) => {
     setAnalysisActive(false);
@@ -283,16 +284,19 @@ export function App() {
   // Horizontal tabs: the active destination is marked by a thin underline
   // rather than a pill, matching the workstation's instrument-panel chrome.
   const navItem =
-    "relative inline-flex h-full flex-1 items-center justify-center gap-2 px-3 text-sm font-medium transition-colors outline-none after:absolute after:inset-x-2 after:-bottom-px after:h-0.5 after:rounded-full after:transition-colors focus-visible:ring-[3px] focus-visible:ring-ring/50";
+    "relative inline-flex h-full flex-1 items-center justify-center gap-2 px-3 text-sm font-medium transition-colors outline-none after:absolute after:inset-x-2 after:-bottom-px after:h-0.5 after:rounded-full after:transition-colors focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50";
   const navActive = "text-foreground after:bg-primary";
   const navIdle =
     "text-muted-foreground after:bg-transparent hover:text-foreground";
 
   if (access === "checking") {
     return (
-      <div className="flex h-screen w-screen items-center justify-center gap-2 bg-background text-sm text-muted-foreground">
-        <span className="h-4 w-4 animate-spin rounded-full border-2 border-border border-t-primary" />
-        Starting…
+      <div className="flex h-screen w-screen flex-col bg-background font-sans text-foreground">
+        {isTauri() && <TitleBar />}
+        <div className="flex flex-1 items-center justify-center gap-2 text-sm text-muted-foreground">
+          <span className="h-4 w-4 animate-spin rounded-full border-2 border-border border-t-primary" />
+          Starting…
+        </div>
       </div>
     );
   }
@@ -326,18 +330,23 @@ export function App() {
       {/* Top bar — destinations and compact status indicators. */}
       <header className="flex h-16 shrink-0 items-stretch border-b border-sidebar-border bg-sidebar px-4">
         <nav className="flex min-w-0 flex-1 items-stretch gap-1" aria-label="Main navigation">
-          {NAV.map(({ id, label, icon: Icon }) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => navigate({ tab: id, session: null })}
-              aria-current={tab === id ? "page" : undefined}
-              className={cn(navItem, tab === id ? navActive : navIdle)}
-            >
-              <Icon className="h-4 w-4" aria-hidden="true" />
-              {label}
-            </button>
-          ))}
+          {NAV.map(({ id, label, icon: Icon }) => {
+            const locked = recording && id !== tab;
+            return (
+              <button
+                key={id}
+                type="button"
+                disabled={locked}
+                onClick={() => navigate({ tab: id, session: null })}
+                aria-current={tab === id ? "page" : undefined}
+                title={locked ? "Stop and save the recording before switching tabs" : undefined}
+                className={cn(navItem, tab === id ? navActive : navIdle)}
+              >
+                <Icon className="h-4 w-4" aria-hidden="true" />
+                {label}
+              </button>
+            );
+          })}
 
           {/*
             Analysis lives in the cloud portal, not here: it is a cohort-level
@@ -347,8 +356,13 @@ export function App() {
           */}
           <button
             type="button"
+            disabled={recording}
             onClick={() => setConfirmAnalysis(true)}
-            title="Opens the clinical portal in your browser"
+            title={
+              recording
+                ? "Stop and save the recording before switching tabs"
+                : "Opens the clinical portal in your browser"
+            }
             className={cn(navItem, analysisActive ? "text-foreground" : navIdle)}
           >
             <BarChart3 className="h-4 w-4" aria-hidden="true" />
@@ -420,11 +434,16 @@ export function App() {
 
           <button
             type="button"
+            disabled={recording}
             onClick={() => navigate({ tab: "settings" })}
             aria-label="Settings"
-            title="Settings"
+            title={
+              recording
+                ? "Stop and save the recording before switching tabs"
+                : "Settings"
+            }
             className={cn(
-              "inline-flex size-9 items-center justify-center rounded-full outline-none transition-colors focus-visible:ring-[3px] focus-visible:ring-ring/50",
+              "inline-flex size-9 items-center justify-center rounded-full outline-none transition-colors focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50",
               tab === "settings"
                 ? "bg-accent text-foreground"
                 : "text-muted-foreground hover:bg-accent hover:text-foreground",
@@ -517,6 +536,7 @@ export function App() {
           {tab === "capture" && (
             <ActiveCapturePage
               patient={patient}
+              onRecordingChange={setRecording}
               onSessionComplete={(document) =>
                 navigate({
                   session: document as unknown as ClinicalSessionDocument,

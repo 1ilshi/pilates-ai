@@ -230,6 +230,16 @@ pub fn runtime_available() -> bool {
 static ORT_ENVIRONMENT: std::sync::OnceLock<ort::environment::Environment> =
     std::sync::OnceLock::new();
 
+/// OS-specific troubleshooting hint when ONNX Runtime fails to initialise.
+#[cfg(target_os = "windows")]
+const RUNTIME_INIT_HINT: &str =
+    "is onnxruntime.dll present and Microsoft Visual C++ 2015-2022 Redistributable (x64) installed?";
+#[cfg(target_os = "macos")]
+const RUNTIME_INIT_HINT: &str =
+    "is libonnxruntime.dylib present and macOS 14.0+ installed?";
+#[cfg(all(unix, not(target_os = "macos")))]
+const RUNTIME_INIT_HINT: &str = "is libonnxruntime.so present?";
+
 fn shared_environment() -> EngineResult<&'static ort::environment::Environment> {
     if let Some(environment) = ORT_ENVIRONMENT.get() {
         return Ok(environment);
@@ -242,7 +252,7 @@ fn shared_environment() -> EngineResult<&'static ort::environment::Environment> 
         .build()
         .map_err(|error| {
             EngineError::Inference(format!(
-                "cannot initialise ONNX Runtime (is onnxruntime.dll present?): {error}"
+                "cannot initialise ONNX Runtime ({RUNTIME_INIT_HINT}): {error}"
             ))
         })?;
 
@@ -346,20 +356,23 @@ impl InferenceEngine {
         let environment = shared_environment()?;
 
         // Tier 1/2 (GPU) then Tier 3 (CPU). A GPU provider that fails to
-        // initialise on this host must not block the app.
+        // initialise on this host must not block the app, and fallback must
+        // report the provider that actually runs.
         let chain = provider_chain();
-        let session = match Self::build_session(environment, model_path, chain) {
-            Ok(session) => session,
+        let (session, provider) = match Self::build_session(environment, model_path, chain) {
+            Ok(session) => (session, active_provider()),
             Err(primary_error) => {
-                Self::build_session(environment, model_path, cpu_only()).map_err(|cpu_error| {
-                    EngineError::Inference(format!(
-                        "no usable execution provider (gpu: {primary_error}; cpu: {cpu_error})"
-                    ))
-                })?
+                let session = Self::build_session(environment, model_path, cpu_only()).map_err(
+                    |cpu_error| {
+                        EngineError::Inference(format!(
+                            "no usable execution provider (gpu: {primary_error}; cpu: {cpu_error})"
+                        ))
+                    },
+                )?;
+                (session, ExecutionProviderKind::Cpu)
             }
         };
 
-        let provider = active_provider();
         let input_name = session
             .inputs()
             .first()

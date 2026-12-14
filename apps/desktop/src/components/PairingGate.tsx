@@ -8,7 +8,8 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { Button, Card } from "@pilates/ui";
-import { openExternal, pairingPoll, pairingStart, type PairingStart } from "../lib/ipc";
+import { isTauri, openExternal, pairingPoll, pairingStart, type PairingStart } from "../lib/ipc";
+import { TitleBar } from "./TitleBar";
 
 const PORTAL_PAIR_URL = "https://pilates-ai.web.app/pair";
 
@@ -105,8 +106,10 @@ export function PairingGate({
   const pairing = phase.kind === "waiting" || phase.kind === "expired" ? phase.pairing : null;
 
   return (
-    <div className="flex h-screen w-screen items-center justify-center bg-background p-6">
-      <Card className="w-full max-w-md p-6">
+    <div className="flex h-screen w-screen flex-col bg-background font-sans text-foreground">
+      {isTauri() && <TitleBar />}
+      <main className="flex flex-1 items-center justify-center overflow-y-auto p-6">
+        <Card className="w-full max-w-md p-6">
         <div className="flex items-center gap-2">
           <ShieldCheck className="h-5 w-5 text-primary" aria-hidden="true" />
           <h1 className="font-display text-lg font-semibold tracking-tight text-foreground">Pair this workstation</h1>
@@ -217,7 +220,8 @@ export function PairingGate({
             Sign in with an account instead
           </button>
         )}
-      </Card>
+        </Card>
+      </main>
     </div>
   );
 }

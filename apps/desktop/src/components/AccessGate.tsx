@@ -1,9 +1,10 @@
 import { useState, type FormEvent } from "react";
 import { KeyRound, Lock } from "lucide-react";
 import { Button, Card, Checkbox, Input, Label } from "@pilates/ui";
-import { authSignIn } from "../lib/ipc";
+import { authSignIn, isTauri } from "../lib/ipc";
 import { Logo } from "./Logo";
 import { PairingGate } from "./PairingGate";
+import { TitleBar } from "./TitleBar";
 
 /** Remembered so a returning colleague does not retype their address. */
 const LAST_EMAIL_KEY = "pilates.last-email";
@@ -72,8 +73,10 @@ export function AccessGate({ onSignedIn }: { onSignedIn: () => void }) {
   }
 
   return (
-    <div className="flex h-screen w-screen items-center justify-center bg-background p-6">
-      <Card className="w-full max-w-md p-6">
+    <div className="flex h-screen w-screen flex-col bg-background font-sans text-foreground">
+      {isTauri() && <TitleBar />}
+      <main className="flex flex-1 items-center justify-center overflow-y-auto p-6">
+        <Card className="w-full max-w-md p-6">
         <div className="flex items-center gap-2.5">
           <Logo className="h-9 w-9 shrink-0" />
           <div>
@@ -162,7 +165,8 @@ export function AccessGate({ onSignedIn }: { onSignedIn: () => void }) {
           The internet is needed once, to sign in. After that this workstation
           works offline.
         </p>
-      </Card>
+        </Card>
+      </main>
     </div>
   );
 }

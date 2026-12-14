@@ -92,8 +92,56 @@ const ENUMERATION_HINT: &str =
 const ENUMERATION_HINT: &str = "";
 
 /// Extra guidance appended to camera-open failures.
+#[cfg(target_os = "macos")]
+const OPEN_FAILURE_HINT: &str = " (check that no other app is using the camera and that Pilates AI \
+                                is allowed in System Settings -> Privacy & Security -> Camera; after \
+                                an app update, toggle Camera access off and back on)";
+#[cfg(not(target_os = "macos"))]
 const OPEN_FAILURE_HINT: &str = " (check that no other app is using the camera and that your \
                                 camera privacy settings allow access)";
+
+/// Ensure macOS AVFoundation camera authorization has been requested before
+/// querying or opening devices.
+///
+/// Without `nokhwa_initialize`, `query()` / `Camera::new()` on macOS can fail
+/// or return an empty list before permission has been granted. On other
+/// platforms this is a no-op.
+fn ensure_camera_permission() -> EngineResult<()> {
+    #[cfg(target_os = "macos")]
+    {
+        if nokhwa::nokhwa_check() {
+            return Ok(());
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
+        nokhwa::nokhwa_initialize(move |granted| {
+            let _ = tx.try_send(granted);
+        });
+        match rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(EngineError::Camera(
+                "camera access was denied by macOS. Allow Pilates AI in System Settings -> \
+                 Privacy & Security -> Camera, then restart the app (after an update, toggle \
+                 Camera access off and back on)."
+                    .into(),
+            )),
+            Err(_) => {
+                if nokhwa::nokhwa_check() {
+                    Ok(())
+                } else {
+                    Err(EngineError::Camera(
+                        "timed out waiting for macOS camera permission. Allow Pilates AI in \
+                         System Settings -> Privacy & Security -> Camera and try again."
+                            .into(),
+                    ))
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(())
+    }
+}
 
 /// Resolve a device index reported by [`list_cameras`] back to the backend's
 /// native [`CameraIndex`], preserving `CameraIndex::String` identifiers used
@@ -111,6 +159,7 @@ fn resolve_camera_index(device_index: u32) -> CameraIndex {
 
 /// Enumerate available capture devices.
 pub fn list_cameras() -> EngineResult<Vec<CameraDescriptor>> {
+    ensure_camera_permission()?;
     let infos = query(ApiBackend::Auto).map_err(|e| {
         EngineError::Camera(format!("device enumeration failed: {e}{ENUMERATION_HINT}"))
     })?;
@@ -348,6 +397,7 @@ fn open_camera(index: &CameraIndex) -> Result<Camera, String> {
 
 /// Open a device and begin streaming into the lock-free frame slot.
 pub fn start(device_index: u32) -> EngineResult<CameraHandle> {
+    ensure_camera_permission()?;
     let latest: Arc<ArcSwapOption<Frame>> = Arc::new(ArcSwapOption::empty());
     let running = Arc::new(AtomicBool::new(true));
     let sequence = Arc::new(AtomicU64::new(0));
